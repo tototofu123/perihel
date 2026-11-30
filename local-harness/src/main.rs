@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -127,6 +127,8 @@ struct Client {
     agent: ureq::Agent,
     thinking: bool,
     last_stats: String,
+    /// Model ids supplied by PERIHEL_MODEL_ENDPOINTS, shown in the picker.
+    extra_models: Vec<String>,
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -134,6 +136,17 @@ fn truncate_chars(s: &str, max: usize) -> String {
     let mut end = max;
     while end > 0 && !s.is_char_boundary(end) { end -= 1; }
     format!("{}\n... [truncated]", &s[..end])
+}
+
+/// Maximum characters fed back from a tool result. Small-context models need
+/// a smaller value. Set PERIHEL_TOOL_OUTPUT_CHARS in the environment; the
+/// binary contains no model-specific limit.
+fn tool_output_limit() -> usize {
+    let Ok(raw) = std::env::var("PERIHEL_TOOL_OUTPUT_CHARS") else { return 6000; };
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 200 => n.min(6000),
+        _ => 6000,
+    }
 }
 
 fn stats_line(tokens: u64, chars: usize, elapsed: Duration) -> String {
@@ -228,7 +241,7 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(900)))
             .build();
         let agent = ureq::Agent::new_with_config(config);
-        Self { base: base.trim_end_matches('/').to_string(), model: model.to_string(), grammar, messages, agent, thinking, last_stats: String::new() }
+        Self { base: base.trim_end_matches('/').to_string(), model: model.to_string(), grammar, messages, agent, thinking, last_stats: String::new(), extra_models: Vec::new() }
     }
 
     fn reset(&mut self) {
@@ -238,7 +251,7 @@ impl Client {
 
     /// Models available from llama.cpp's /v1/models plus local GGUF files.
     fn available_models(&self, root: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<String> = self.extra_models.clone();
         if let Ok(resp) = self.agent.get(&format!("{}/v1/models", self.base)).call() {
             if let Ok(v) = resp.into_body().read_json::<Value>() {
                 if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
@@ -874,7 +887,7 @@ fn web_fetch(args: &Value) -> ToolResult {
     }
     text.push_str(rest);
     let collapsed: Vec<&str> = text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-    let out = truncate_chars(&collapsed.join("\n"), 6000);
+    let out = truncate_chars(&collapsed.join("\n"), tool_output_limit());
     let _ = skip;
     ToolResult { ok: true, output: out, refused: None }
 }
@@ -887,7 +900,7 @@ impl ToolResult {
             format!("TOOL RESULT: REFUSED — {r}\nPick a different tool or fix the arguments.")
         } else {
             format!("TOOL RESULT ({}):\n{}", if self.ok { "OK" } else { "FAILED" },
-                    &truncate_chars(&self.output, 6000))
+                    &truncate_chars(&self.output, tool_output_limit()))
         }
     }
 }
@@ -1049,10 +1062,24 @@ impl Sidecar {
             return Ok(());
         }
         // An llama-server someone else started is fine to use — we just don't
-        // own it, so we won't kill it on exit.
+        // own it, so we won't kill it on exit. This also covers any
+        // OpenAI-compatible server on another machine (e.g. a model served from
+        // a network share) as long as it exposes /health.
         if self.child.is_none() && self.healthy() {
             self.model = model.to_string();
             return Ok(());
+        }
+        // Remote-only mode: never spawn llama.cpp, which has no access to
+        // weights hosted elsewhere. Set PERIHEL_NO_AUTOSTART=1 when pointing at
+        // a server that is managed outside this harness.
+        if std::env::var("PERIHEL_NO_AUTOSTART")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "no server at {} (PERIHEL_NO_AUTOSTART=1; start the remote server first)",
+                self.base
+            ));
         }
 
         self.stop();
@@ -1201,6 +1228,8 @@ fn resolve_gguf(root: &Path, name: &str) -> Option<PathBuf> {
 struct App {
     client: Client,
     sidecar: Sidecar,
+    /// Optional id -> base URL map from PERIHEL_MODEL_ENDPOINTS.
+    model_endpoints: HashMap<String, String>,
     root: PathBuf,
     max_rounds: usize,
     tui: bool,
@@ -1252,8 +1281,16 @@ impl App {
             return;
         }
         self.sidecar.stop();
+        // A configured endpoint switches the whole base URL with the model.
+        // Local GGUF names keep the legacy behavior: same base, new model id.
+        if let Some(base) = self.model_endpoints.get(&name).cloned() {
+            self.client.base = base.trim_end_matches('/').to_string();
+            self.sidecar = Sidecar::new(&base, &self.root);
+            self.inform(&format!("model = {name} @ {base}"));
+        } else {
+            self.inform(&format!("model = {name}"));
+        }
         self.client.model = name.clone();
-        self.inform(&format!("model = {name}"));
         self.inform(&format!("starting model {name}..."));
         match self.sidecar.ensure(&name) {
             Ok(()) => self.inform("model ready"),
@@ -1721,8 +1758,52 @@ fn banner(app: &App) {
         if app.client.thinking { "ON" } else { "OFF" });
 }
 
+/// Parse `id=base_url;id2=base_url2` from PERIHEL_MODEL_ENDPOINTS.
+/// This is configuration only: no model paths, credentials, or host names are
+/// stored in the binary or in the repository.
+fn parse_model_endpoints() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(raw) = std::env::var("PERIHEL_MODEL_ENDPOINTS") else { return out; };
+    for entry in raw.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() { continue; }
+        if let Some((id, url)) = entry.split_once('=') {
+            let id = id.trim();
+            let url = url.trim().trim_end_matches('/');
+            if !id.is_empty() && !url.is_empty() {
+                out.insert(id.to_string(), url.to_string());
+            }
+        }
+    }
+    out
+}
+
 fn main() {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // PERIHEL_BASE_URL lets the same binary talk to llama.cpp locally or to an
+    // OpenAI-compatible server on another machine without changing shortcuts.
+    if cli.base_url == "http://127.0.0.1:8090" {
+        if let Ok(v) = std::env::var("PERIHEL_BASE_URL") {
+            let v = v.trim();
+            if !v.is_empty() { cli.base_url = v.to_string(); }
+        }
+    }
+    // PERIHEL_MODEL_ENDPOINTS maps selectable model ids to OpenAI-compatible
+    // base URLs, for example: "coder=http://127.0.0.1:8080;chat=http://127.0.0.1:8091".
+    // The map is read from the environment; the binary contains no host names.
+    let endpoints = parse_model_endpoints();
+    // PERIHEL_MODEL_ID is the server-side model id (distinct from PERIHEL_MODEL,
+    // which is a local GGUF path). Useful for remote models served from shares.
+    let model_id = cli.model.clone().or_else(|| {
+        std::env::var("PERIHEL_MODEL_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    });
+    // If the initial model has a configured endpoint, use it unless the caller
+    // explicitly passed --base-url.
+    if cli.base_url == "http://127.0.0.1:8090" {
+        if let Some(id) = model_id.as_deref() {
+            if let Some(url) = endpoints.get(id) { cli.base_url = url.clone(); }
+        }
+    }
     let canonical = fs::canonicalize(&cli.workspace).unwrap_or_else(|_| cli.workspace.clone());
     // Windows canonicalize() returns \\?\C:\... ; strip it for readable output.
     let root = PathBuf::from(canonical.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -1737,12 +1818,13 @@ fn main() {
     };
     let mut client = Client::new(
         &cli.base_url,
-        cli.model.as_deref().unwrap_or("local-model"),
+        model_id.as_deref().unwrap_or("local-model"),
         grammar,
         cli.thinking,
     );
+    client.extra_models = endpoints.keys().cloned().collect();
     // No --model given: pick the first real model instead of a placeholder.
-    if cli.model.is_none() {
+    if model_id.is_none() {
         if let Some(first) = client.available_models(&root).into_iter().next() {
             client.model = first;
         }
@@ -1750,6 +1832,7 @@ fn main() {
     let mut app = App {
         client,
         sidecar: Sidecar::new(&cli.base_url, &root),
+        model_endpoints: endpoints,
         root,
         max_rounds: cli.max_rounds,
         tui: !cli.cli,
@@ -2181,6 +2264,7 @@ mod layout_tests {
         let app = App {
             client: Client::new("http://127.0.0.1:1", "tiny-model", None, false),
             sidecar: Sidecar::new("http://127.0.0.1:1", Path::new(".")),
+            model_endpoints: HashMap::new(),
             root: PathBuf::from("."),
             max_rounds: 0,
             tui: true,
@@ -2218,6 +2302,7 @@ mod layout_tests {
         let app = App {
             client: Client::new("http://127.0.0.1:1", "tiny-model", None, false),
             sidecar: Sidecar::new("http://127.0.0.1:1", Path::new(".")),
+            model_endpoints: HashMap::new(),
             root: PathBuf::from("."),
             max_rounds: 0,
             tui: true,
@@ -2269,6 +2354,7 @@ mod layout_tests {
         let app = App {
             client: Client::new("http://127.0.0.1:1", "tiny-model", None, false),
             sidecar: Sidecar::new("http://127.0.0.1:1", Path::new(".")),
+            model_endpoints: HashMap::new(),
             root: PathBuf::from("."),
             max_rounds: 0,
             tui: true,
@@ -2328,6 +2414,7 @@ mod layout_tests {
         let app = App {
             client: Client::new("http://127.0.0.1:1", "tiny-model", None, false),
             sidecar: Sidecar::new("http://127.0.0.1:1", Path::new(".")),
+            model_endpoints: HashMap::new(),
             root: PathBuf::from("."),
             max_rounds: 0,
             tui: true,
@@ -2360,6 +2447,7 @@ mod layout_tests {
         let mut app = App {
             client: Client::new("http://127.0.0.1:1", "tiny-model", None, false),
             sidecar: Sidecar::new("http://127.0.0.1:1", Path::new(".")),
+            model_endpoints: HashMap::new(),
             root: PathBuf::from("."),
             max_rounds: 0,
             tui: true,
@@ -2391,6 +2479,7 @@ mod layout_tests {
         let app = App {
             client: Client::new("http://127.0.0.1:1", "tiny-model", None, false),
             sidecar: Sidecar::new("http://127.0.0.1:1", Path::new(".")),
+            model_endpoints: HashMap::new(),
             root: PathBuf::from("."),
             max_rounds: 0,
             tui: true,

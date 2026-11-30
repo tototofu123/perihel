@@ -98,3 +98,26 @@ cd mobile
 - **Local-first** — sync is additive; offline Perihel is complete Perihel.
 
 MIT
+
+## Remote model endpoints
+
+The local harness can talk to any OpenAI-compatible server. Set
+`PERIHEL_MODEL_ENDPOINTS` to map selectable model ids to base URLs:
+
+```powershell
+$env:PERIHEL_MODEL_ENDPOINTS = "coder=http://127.0.0.1:8080;chat=http://127.0.0.1:8091"
+$env:PERIHEL_MODEL_ID = "chat"
+$env:PERIHEL_NO_AUTOSTART = "1"
+perihel --cli
+```
+
+Use the base URL without `/v1`. The harness appends `/v1/chat/completions`
+and probes `/health`. In the TUI or CLI, `/model coder` switches both the
+model id and its endpoint. Keep credentials in the environment, never in a
+config file or in the repository. No host names, paths, tokens, or model files
+are hardcoded in the binary.
+
+For servers that reject the `grammar` request field, start with `--no-grammar`.
+Tool calls are still parsed from JSON output. For small-context models, set
+`PERIHEL_TOOL_OUTPUT_CHARS` (for example `1000`) to cap tool results before
+they are fed back into the prompt.
