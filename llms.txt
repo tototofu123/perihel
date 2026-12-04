@@ -3,7 +3,7 @@
 Lai Man To is an AI engineer in Hong Kong. He studies Computer Engineering and AI at HKUST and graduates in spring 2027.
 
 ## This site
-- https://tototofu123.github.io/perihel/ : Perihel, a local AI companion. A monorepo of small self-hosted tools, built around one idea: your machine and your data stay yours.
+- https://tototofu123.github.io/perihel/ : Perihel, a local AI companion. Capture on desktop or phone, dictation, sorted into 7 kinds, reminders from times mentioned. Your machine and your data stay yours.
 - https://github.com/tototofu123/perihel : Source code
 
 ## Contact
