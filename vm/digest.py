@@ -1022,6 +1022,9 @@ def send_digest() -> dict:
     except Exception as e:
         return {"sent": False, "chats": 0, "chunks": 0, "data": data,
                 "error": f"could not read Telegram chats: {type(e).__name__}"}
+    target = os.environ.get("PERIHEL_DIGEST_CHAT_ID", "").strip()
+    if target:
+        chat_ids = [int(target)]
     if not chat_ids:
         return {"sent": False, "chats": 0, "chunks": 0, "data": data,
                 "error": "no Telegram chats known yet — the bot has not seen any chat"}
