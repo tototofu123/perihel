@@ -389,8 +389,9 @@ def summarise(text: str, query: str | None = None,
         from ai import nim_call_fallback  # lazy: keeps this module
         # importable without nim.key (only summarisation needs the key)
         resp, _used = nim_call_fallback(messages, timeout=30,
-                                        model=use_model, role="worker")
-        return resp["choices"][0]["message"]["content"].strip()
+                                        model=use_model, role="worker",
+                                        max_tokens=300)
+        return (resp["choices"][0]["message"].get("content") or "").strip()
     except Exception:
         pass
     # NIM chain down: try Gemini (Google AI Studio free tier) with the
@@ -399,6 +400,6 @@ def summarise(text: str, query: str | None = None,
     try:
         from ai import gemini_call  # lazy, same reason as above
         resp = gemini_call(messages, timeout=30)
-        return resp["choices"][0]["message"]["content"].strip()
+        return (resp["choices"][0]["message"].get("content") or "").strip()
     except Exception:
         return ""

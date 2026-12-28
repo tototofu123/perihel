@@ -13,6 +13,7 @@ text instead of tool calls (unsupported/changed API), we fall back to a
 strict-JSON prompt so processing still succeeds.
 """
 import base64
+import fcntl
 import http.client
 import io
 import json
@@ -48,24 +49,23 @@ VISION_FALLBACKS = [m.strip() for m in os.environ.get(
 ROLES = ("bot", "worker", "default")
 DEFAULT_ROLE = "default"
 
-MIN_CALL_GAP_S = 2          # never hit the API more often than this, per role.
-# The free tier allows 40 req/min (one call per 1.5 s); 2 s = 30/min,
-# so there is margin and a 2-turn capture no longer burns 10 s just
-# sleeping between its own turns (measured baseline 2026-11-09: the
-# 5 s gap cost up to 10 s of a 29-37 s /v1/chat round-trip).
+MIN_CALL_GAP_S = 1.6        # global minimum gap between NIM call starts.
+# The free tier allows 40 req/min per key (one call per 1.5 s) and all
+# roles share the one nim.key, so the limiter is global per key, not
+# per role: a file lock plus a last-call timestamp in DATA_DIR spaces
+# call starts across bot, worker, digest and server processes.
+# 1.6 s = 37.5/min, under the limit with margin. If the files cannot
+# be written, an in-process limiter is the fallback, never a crash.
 RETRY_AFTER_S = 120         # retry-once window
-_last_call: dict[str, float] = {}   # role -> timestamp of its last NIM call
+_last_call_global = 0.0     # in-process fallback limiter state
+_rate_lock = threading.Lock()
 _call_counts: dict[str, int] = {}   # role -> NIM calls made this process
 
-# One persistent HTTPS connection to the NIM endpoint, shared by all
-# threads (the server is ThreadingHTTPServer, so http.client objects
-# must never be used concurrently — the lock serialises every call).
-# urllib opens a fresh TCP+TLS handshake per request (~0.3-1 s each);
-# reusing the connection keeps that cost to once per server lifetime.
-# A stale connection (server-side idle close) fails fast and is
-# retried once on a fresh connection inside _nim_call, below.
-_nim_conn: http.client.HTTPSConnection | None = None
-_nim_conn_lock = threading.Lock()
+# No shared connection: every call opens a fresh HTTPSConnection with
+# the caller's own timeout. The old shared connection kept the first
+# call's socket timeout for every later call and serialised all roles
+# behind one lock (measured 2026-12-28: a timeout=1 call took 7.6 s).
+# The handshake cost (~0.3-1 s) is the price of real timeouts.
 _key_cache: dict[str, str] = {}     # key filename -> key contents (hits only;
                                     # a miss is never cached, so creating a
                                     # key file while the server runs works)
@@ -249,68 +249,162 @@ def now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _rate_limit_wait():
+    """Space NIM call starts at least MIN_CALL_GAP_S apart, globally
+    per key across processes. Holds the file lock while sleeping (at
+    most the gap) so two processes cannot both pass the check, then
+    stamps the start time. Any file failure falls back to the
+    in-process limiter."""
+    global _last_call_global
+    try:
+        with open(os.path.join(DATA_DIR, ".nim-rate.lock"), "a+") as lock_f:
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            stamp_path = os.path.join(DATA_DIR, ".nim-last-call")
+            try:
+                last = float(open(stamp_path).read().strip())
+            except (OSError, ValueError):
+                last = 0.0
+            wait = MIN_CALL_GAP_S - (time.time() - last)
+            if wait > 0:
+                time.sleep(wait)
+            with open(stamp_path, "w") as f:
+                f.write(str(time.time()))
+        return
+    except OSError:
+        pass
+    with _rate_lock:
+        wait = MIN_CALL_GAP_S - (time.time() - _last_call_global)
+        if wait > 0:
+            time.sleep(wait)
+        _last_call_global = time.time()
+
+
 def _nim_post(body: dict, headers: dict, timeout: int) -> dict:
-    """One POST to the NIM endpoint over the shared persistent
-    connection. Raises urllib.error.HTTPError on a non-200 status (so
-    _is_retryable keeps working on .code) and the underlying
-    connection error on a transport failure. A stale connection is
-    retried once on a fresh one; anything else propagates."""
-    global _nim_conn
+    """One POST to the NIM endpoint on a fresh connection carrying
+    this call's timeout. Raises urllib.error.HTTPError on a non-200
+    status (so _is_retryable keeps working on .code, and 429 handling
+    can read Retry-After from .headers) and the underlying connection
+    error on a transport failure. No replay retry: a failed POST may
+    already have reached NVIDIA."""
     payload = json.dumps(body).encode()
-    for attempt in range(2):
-        if _nim_conn is None:
-            _nim_conn = http.client.HTTPSConnection(
-                "integrate.api.nvidia.com", timeout=timeout)
-        try:
-            _nim_conn.request("POST", "/v1/chat/completions",
-                              body=payload, headers=headers)
-            resp = _nim_conn.getresponse()
-            data = resp.read()
-        except (ConnectionError, http.client.HTTPException, OSError):
-            _nim_conn.close()
-            _nim_conn = None
-            if attempt == 0:
-                continue
-            raise
-        if resp.status == 200:
-            return json.loads(data.decode())
-        raise urllib.error.HTTPError(
-            NIM_URL, resp.status, resp.reason,
-            dict(resp.getheaders()), io.BytesIO(data))
+    conn = http.client.HTTPSConnection("integrate.api.nvidia.com",
+                                       timeout=timeout)
+    try:
+        conn.request("POST", "/v1/chat/completions",
+                     body=payload, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+    finally:
+        conn.close()
+    if resp.status == 200:
+        return json.loads(data.decode())
+    raise urllib.error.HTTPError(
+        NIM_URL, resp.status, resp.reason,
+        dict(resp.getheaders()), io.BytesIO(data))
 
 
-def _nim_call(messages, tools=None, timeout=30, model=None, role=None):
-    """Single NIM request honoring the per-role rate limit. Returns the
-    response JSON. model overrides the global MODEL for this one call
-    (the Telegram bot passes PERIHEL_BOT_MODEL); None means the server
-    default. role picks the key file and the rate limiter (see
-    get_nim_key); None/unknown means the default role. Each call is
-    logged with its role, model, per-role count and milliseconds, so
-    latency is visible in the server log. Timeout is 30 s on purpose:
-    a model that has not answered in 30 s is not going to (it is
-    queued or the key lacks the entitlement), so fail fast and let the
-    caller retry later instead of leaving the user waiting for
-    minutes."""
+def _retry_after_s(exc) -> float | None:
+    """Retry-After seconds from a 429, or None. Headers arrive as a
+    dict from _nim_post, but accept an email.message too."""
+    headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+    if not headers:
+        return None
+    try:
+        value = headers.get("Retry-After") or headers.get("retry-after")
+    except AttributeError:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _empty_reply(resp: dict) -> bool:
+    """True when a 200 reply carries nothing usable: no text content
+    and no tool calls. Reasoning models that burn the whole
+    max_tokens budget thinking return exactly this (finish_reason
+    length, content null). A tool-call reply with empty text is a
+    success. Truncated but non-empty text is kept, not failed."""
+    try:
+        msg = resp["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError):
+        return True
+    if msg.get("tool_calls"):
+        return False
+    return not (msg.get("content") or "").strip()
+
+
+def _nim_call(messages, tools=None, timeout=30, model=None, role=None,
+              max_tokens=450):
+    """Single NIM request honoring the global per-key rate limit.
+    Returns the response JSON. model overrides the global MODEL for
+    this one call; role picks the key file. max_tokens is per task:
+    tool, JSON and digest calls pass 300, vision keeps 450.
+
+    Super-VL gets chat_template_kwargs enable_thinking false: it is a
+    reasoning model and reasoning tokens count against max_tokens, so
+    with thinking on it regularly returns empty content after burning
+    the whole budget (measured 2026-12-28: 91 percent of completion
+    tokens were reasoning, long task returned 0 chars; thinking off
+    returned 2329 chars and correct tool calls in 2 s). Keyed by
+    model name, other models are unaffected.
+
+    A 429 retries the same model after Retry-After (or 5 s, 10 s
+    backoff): the limit is per key, so a fallback model cannot help.
+    Total 429 wait is capped at 30 s so the bot reply window holds;
+    past that the 429 propagates and the caller queues its retry.
+    Every call logs finish_reason and token usage, with an EMPTY
+    marker, so reasoning burn is visible in the journal."""
     role = validate_role(role)
-    wait = MIN_CALL_GAP_S - (time.time() - _last_call.get(role, 0.0))
-    if wait > 0:
-        time.sleep(wait)
-    body = {"model": model or MODEL, "messages": messages, "max_tokens": 450,
-            "temperature": 0.3, "stream": False}
+    use_model = model or MODEL
+    body = {"model": use_model, "messages": messages,
+            "max_tokens": max_tokens, "temperature": 0.3, "stream": False}
+    if "nemotron-3.5-super-vl" in use_model:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"
     headers = {"Authorization": f"Bearer {get_nim_key(role)}",
                "Content-Type": "application/json"}
-    t0 = time.time()
-    with _nim_conn_lock:
-        out = _nim_post(body, headers, timeout)
-    ms = int((time.time() - t0) * 1000)
-    _last_call[role] = time.time()
-    _call_counts[role] = _call_counts.get(role, 0) + 1
-    print(f"NIM call: role={role} model={body['model']} "
-          f"calls_for_role={_call_counts[role]} ms={ms}", flush=True)
-    return out
+    waited_429 = 0.0
+    for attempt in range(3):
+        _rate_limit_wait()
+        t0 = time.time()
+        try:
+            out = _nim_post(body, headers, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 2:
+                raise
+            wait = _retry_after_s(e)
+            if wait is None:
+                wait = 5.0 * (2 ** attempt)
+            wait = min(wait, 20.0)
+            if waited_429 + wait > 30.0:
+                raise
+            print(f"NIM 429: role={role} model={use_model} "
+                  f"backing off {wait:.1f}s (attempt {attempt + 1})",
+                  flush=True)
+            time.sleep(wait)
+            waited_429 += wait
+            continue
+        ms = int((time.time() - t0) * 1000)
+        _call_counts[role] = _call_counts.get(role, 0) + 1
+        choice = (out.get("choices") or [{}])[0]
+        usage = out.get("usage") or {}
+        details = usage.get("completion_tokens_details") or {}
+        reasoning = details.get("reasoning_tokens",
+                                usage.get("reasoning_tokens"))
+        msg = choice.get("message") or {}
+        chars = len(msg.get("content") or "")
+        print(f"NIM call: role={role} model={use_model} "
+              f"calls_for_role={_call_counts[role]} ms={ms} "
+              f"finish={choice.get('finish_reason')} "
+              f"prompt_tokens={usage.get('prompt_tokens')} "
+              f"completion_tokens={usage.get('completion_tokens')} "
+              f"reasoning_tokens={reasoning} content_chars={chars} "
+              f"tool_calls={len(msg.get('tool_calls') or [])}"
+              f"{' EMPTY' if _empty_reply(out) else ''}", flush=True)
+        return out
 
 
 # Fallback chain (issue #23): models proven to answer on the free tier,
@@ -356,7 +450,7 @@ def _is_retryable(exc) -> bool:
 
 
 def nim_call_fallback(messages, tools=None, timeout=30, model=None,
-                      role=None, max_attempts: int = 3):
+                      role=None, max_attempts: int = 3, max_tokens=450):
     """_nim_call with a model fallback chain. Returns (response,
     model_used). Tries the configured model first, then each fallback
     once, on retryable failures only. Raises the last exception when
@@ -366,11 +460,21 @@ def nim_call_fallback(messages, tools=None, timeout=30, model=None,
     last_exc = None
     for m in _fallback_chain(model)[:max_attempts]:
         try:
-            return _nim_call(messages, tools=tools, timeout=timeout,
-                             model=m, role=role), m
+            resp = _nim_call(messages, tools=tools, timeout=timeout,
+                             model=m, role=role, max_tokens=max_tokens)
+            if _empty_reply(resp):
+                # HTTP 200 but nothing usable (reasoning burn). Count
+                # it as a model failure so the chain falls back
+                # instead of saving an empty success.
+                raise ValueError(f"{m} returned empty content")
+            return resp, m
         except Exception as e:
             last_exc = e
-            if not _is_retryable(e):
+            # Empty-content ValueError from the check above is a model
+            # failure, retryable like a timeout.
+            if not _is_retryable(e) and not (
+                    isinstance(e, ValueError)
+                    and "empty content" in str(e)):
                 raise
             _dead_until[m] = time.time() + _DEAD_TTL_S
             print(f"NIM fallback: {m} failed ({str(e)[:60]}), "
@@ -486,7 +590,7 @@ def _json_turn(raw_content: str, system_msg: dict, model=None, role=None):
             fb, _used = nim_call_fallback([
                 {"role": "system", "content": JSON_INSTRUCTION},
                 {"role": "user", "content": raw_content},
-            ], model=attempt_model, role=role)
+            ], model=attempt_model, role=role, max_tokens=300)
         except Exception as e:
             print(f"JSON turn call failed (model={attempt_model}): "
                   f"{str(e)[:120]}", flush=True)
@@ -766,7 +870,8 @@ def process_capture(uuid: str, thumb_data_uri: str | None = None,
         for _turn in range(2):
             try:
                 resp, _used = nim_call_fallback(messages, tools=tools,
-                                                model=model, role=role)
+                                                model=model, role=role,
+                                                max_tokens=300)
                 msg = resp["choices"][0]["message"]
             except Exception as e:  # network / 5xx / rate-limit — retry-once later
                 if summary:  # a write already landed; do not lose it
